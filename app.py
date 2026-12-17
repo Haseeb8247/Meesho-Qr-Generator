@@ -1,10 +1,10 @@
+import os
+import base64
 
 from pathlib import Path
-from uuid import uuid4
+from tempfile import TemporaryDirectory
 
-import pandas as pd
-from flask import Flask, render_template, request, send_file, url_for
-from werkzeug.utils import secure_filename
+from flask import Flask, render_template, request, make_response
 
 from meesho_qr_generator import (
     extract_pdf_orders,
@@ -13,25 +13,6 @@ from meesho_qr_generator import (
 )
 
 app = Flask(__name__)
-import os
-import tempfile
-from pathlib import Path
-
-BASE_DIR = Path(__file__).resolve().parent
-
-if os.environ.get("VERCEL"):
-    STORAGE_DIR = Path(tempfile.gettempdir())
-else:
-    STORAGE_DIR = BASE_DIR
-
-UPLOAD_DIR = STORAGE_DIR / "uploads"
-OUTPUT_DIR = STORAGE_DIR / "outputs"
-
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-UPLOAD_DIR.mkdir(exist_ok=True)
-OUTPUT_DIR.mkdir(exist_ok=True)
 
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
 
@@ -39,155 +20,196 @@ ALLOWED_PDF = {".pdf"}
 ALLOWED_CSV = {".csv"}
 
 
+# Check file extension
 def valid_file(filename, allowed_extensions):
     return Path(filename).suffix.lower() in allowed_extensions
 
 
+# Convert generated file into downloadable browser data
+def create_data_url(file_path, mime_type):
+
+    file_data = file_path.read_bytes()
+
+    encoded_data = base64.b64encode(file_data).decode("ascii")
+
+    return f"data:{mime_type};base64,{encoded_data}"
+
+
 @app.route("/", methods=["GET", "POST"])
 def index():
+
     stats = None
     downloads = None
     error = None
 
     if request.method == "POST":
+
         pdf_file = request.files.get("pdf_file")
         csv_file = request.files.get("csv_file")
 
+        # Validate uploaded files
         if not pdf_file or not pdf_file.filename:
-            error = "Please upload the Meesho shipping-label PDF."
+
+            error = "Please upload the shipping-label PDF."
 
         elif not csv_file or not csv_file.filename:
-            error = "Please upload the Meesho orders CSV."
+
+            error = "Please upload the orders CSV."
 
         elif not valid_file(pdf_file.filename, ALLOWED_PDF):
+
             error = "The shipping-label file must be a PDF."
 
         elif not valid_file(csv_file.filename, ALLOWED_CSV):
+
             error = "The orders file must be a CSV."
 
         else:
-            job_id = uuid4().hex
-
-            pdf_path = UPLOAD_DIR / (
-                f"{job_id}_{secure_filename(pdf_file.filename)}"
-            )
-            csv_path = UPLOAD_DIR / (
-                f"{job_id}_{secure_filename(csv_file.filename)}"
-            )
-
-            output_pdf = OUTPUT_DIR / f"{job_id}_printable_qr.pdf"
-            output_excel = OUTPUT_DIR / f"{job_id}_match_report.xlsx"
 
             try:
-                pdf_file.save(pdf_path)
-                csv_file.save(csv_path)
 
-                # Extract AWB and sub-order IDs from each PDF page.
-                records = extract_pdf_orders(pdf_path)
+                # Create a separate temporary folder for every request
+                with TemporaryDirectory() as temp_folder:
 
-                if not records:
-                    raise ValueError(
-                        "No pages were found in the uploaded PDF."
+                    temp_dir = Path(temp_folder)
+
+                    pdf_path = temp_dir / "shipping_labels.pdf"
+                    csv_path = temp_dir / "orders.csv"
+
+                    output_pdf = temp_dir / "printable_qr.pdf"
+                    output_excel = temp_dir / "match_report.xlsx"
+
+                    # Save uploaded files
+                    pdf_file.save(pdf_path)
+                    csv_file.save(csv_path)
+
+                    # Extract PDF records
+                    records = extract_pdf_orders(pdf_path)
+
+                    if not records:
+                        raise ValueError(
+                            "No pages were found in the uploaded PDF."
+                        )
+
+                    # Match records with CSV
+                    results = match_with_csv(records, csv_path)
+
+                    # Generate printable QR PDF
+                    create_printable_pdf(results, output_pdf)
+
+                    # Generate Excel report
+                    results.to_excel(
+                        output_excel,
+                        index=False,
+                        engine="openpyxl",
                     )
 
-                # Match the extracted sub-order IDs against the CSV.
-                results = match_with_csv(records, csv_path)
+                    # Calculate statistics
+                    total = len(results)
 
-                # Generate the printable QR PDF.
-                create_printable_pdf(results, output_pdf)
+                    awb_count = (
+                        results["AWB"]
+                        .fillna("")
+                        .astype(str)
+                        .str.strip()
+                        .ne("")
+                        .sum()
+                    )
 
-                # Save the matching report.
-                results.to_excel(
-                    output_excel,
-                    index=False,
-                    engine="openpyxl",
-                )
+                    suborder_count = (
+                        results["Sub Order No"]
+                        .fillna("")
+                        .astype(str)
+                        .str.strip()
+                        .ne("")
+                        .sum()
+                    )
 
-                total = len(results)
-                awb_count = (
-                    results["AWB"].astype(str).str.strip().ne("").sum()
-                )
-                suborder_count = (
-                    results["Sub Order No"]
-                    .astype(str).str.strip().ne("").sum()
-                )
-                packet_count = (
-                    results["Packet Id"].astype(str).str.strip().ne("").sum()
-                )
-                matched_count = (
-                    results["Match Result"]
-                    .astype(str).str.startswith("MATCHED").sum()
-                )
+                    packet_count = (
+                        results["Packet Id"]
+                        .fillna("")
+                        .astype(str)
+                        .str.strip()
+                        .ne("")
+                        .sum()
+                    )
 
-                stats = {
-                    "total": int(total),
-                    "awb": int(awb_count),
-                    "suborders": int(suborder_count),
-                    "packets": int(packet_count),
-                    "matched": int(matched_count),
-                    "unmatched": int(total - matched_count),
-                }
+                    matched_count = (
+                        results["Match Result"]
+                        .astype(str)
+                        .str.startswith("MATCHED")
+                        .sum()
+                    )
 
-                downloads = {
-                    "pdf": url_for("download_file", job_id=job_id, kind="pdf"),
-                    "excel": url_for(
-                        "download_file", job_id=job_id, kind="excel"
-                    ),
-                }
+                    stats = {
+                        "total": int(total),
+                        "awb": int(awb_count),
+                        "suborders": int(suborder_count),
+                        "packets": int(packet_count),
+                        "matched": int(matched_count),
+                        "unmatched": int(total - matched_count),
+                    }
 
-            except Exception as exc:
-                error = str(exc)
+                    # Send generated files directly to browser
+                    downloads = {
+                        "pdf": create_data_url(
+                            output_pdf,
+                            "application/pdf",
+                        ),
 
-            finally:
-                # Uploaded files are temporary; generated reports are kept.
-                pdf_path.unlink(missing_ok=True)
-                csv_path.unlink(missing_ok=True)
+                        "excel": create_data_url(
+                            output_excel,
+                            "application/vnd.openxmlformats-"
+                            "officedocument.spreadsheetml.sheet",
+                        ),
+                    }
 
-    return render_template(
+                # Temporary files are automatically deleted here
+
+            except Exception:
+
+                app.logger.exception("QR generation failed")
+
+                error = "Unable to process the supplied files."
+                stats = None
+                downloads = None
+
+    html = render_template(
         "index.html",
         stats=stats,
         downloads=downloads,
         error=error,
     )
 
+    # Prevent oversized responses on Vercel
+    if os.environ.get("VERCEL"):
 
-@app.route("/download/<job_id>/<kind>")
-def download_file(job_id, kind):
-    # Never accept arbitrary filesystem paths from a URL.
-    if not job_id.isalnum():
-        return "Invalid job ID", 400
+        if len(html.encode("utf-8")) > 4_400_000:
 
-    file_map = {
-        "pdf": (
-            OUTPUT_DIR / f"{job_id}_printable_qr.pdf",
-            "meesho_awb_packet_qr_printable.pdf",
-        ),
-        "excel": (
-            OUTPUT_DIR / f"{job_id}_match_report.xlsx",
-            "meesho_awb_packet_qr_match_report.xlsx",
-        ),
-    }
+            html = render_template(
+                "index.html",
+                stats=None,
+                downloads=None,
+                error=(
+                    "Generated files exceed the Vercel response limit. "
+                    "Please process a smaller batch."
+                ),
+            )
 
-    if kind not in file_map:
-        return "Invalid download type", 404
+    response = make_response(html)
 
-    path, download_name = file_map[kind]
+    # Prevent caching of generated order documents
+    response.headers["Cache-Control"] = "no-store"
 
-    if not path.is_file():
-        return "File not found or expired", 404
-
-    return send_file(
-        path,
-        as_attachment=True,
-        download_name=download_name,
-    )
+    return response
 
 
 @app.errorhandler(413)
 def file_too_large(_error):
+
     return render_template(
         "index.html",
-        error="File is too large. Maximum upload size is 100 MB.",
+        error="Uploaded files exceed the permitted size.",
         stats=None,
         downloads=None,
     ), 413
