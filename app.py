@@ -13,10 +13,22 @@ from meesho_qr_generator import (
 )
 
 app = Flask(__name__)
+import os
+import tempfile
+from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-UPLOAD_DIR = BASE_DIR / "uploads"
-OUTPUT_DIR = BASE_DIR / "outputs"
+
+if os.environ.get("VERCEL"):
+    STORAGE_DIR = Path(tempfile.gettempdir())
+else:
+    STORAGE_DIR = BASE_DIR
+
+UPLOAD_DIR = STORAGE_DIR / "uploads"
+OUTPUT_DIR = STORAGE_DIR / "outputs"
+
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
